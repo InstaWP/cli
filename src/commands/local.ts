@@ -35,7 +35,7 @@ import { listLocalFiles } from '../lib/sftp-sync.js';
 import { sanitizeName, defaultInstanceName, pushTargetRef, parseTablePrefix, parseSqlTableNames } from '../lib/local-instance.js';
 import { generateMysqlDump } from '../lib/sqlite-to-mysql.js';
 import { loadSqlite } from '../lib/sqlite.js';
-import { resolveLocalSqlitePath } from '../lib/local-sqlite.js';
+import { resolvePushSqlitePath } from '../lib/local-sqlite.js';
 import { success, error, table, spinner, info, isJsonMode } from '../lib/output.js';
 import type { LocalInstance, SshConnection } from '../types.js';
 
@@ -816,11 +816,10 @@ function isShellSafeUrl(u: string): boolean {
 async function pushDatabase(instance: LocalInstance, site: any, conn: SshConnection, opts: any): Promise<'done' | 'cancelled' | 'dry'> {
   // sqlite-database-integration 3.x keeps the DB in a secret .ht.<hex>/ dir recorded
   // in db-path.php, not at the legacy .ht.sqlite — see resolveLocalSqlitePath().
-  const resolved = resolveLocalSqlitePath(instance);
+  const resolved = resolvePushSqlitePath(instance);
   for (const w of resolved.warnings) console.error(chalk.yellow('! ' + w));
-  if (!resolved.path) {
-    error('No local database found. Skipping DB push. Checked:\n' +
-      resolved.checked.map((p) => `  - ${p}`).join('\n'));
+  if ('error' in resolved) {
+    error('Skipping DB push. ' + resolved.error);
     process.exit(1);
   }
   const sqlitePath = resolved.path;

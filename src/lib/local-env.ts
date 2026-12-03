@@ -187,7 +187,7 @@ export function buildMountArgs(
   return [`${opts.beforeInstall ? '--mount-before-install' : '--mount'}=${hostPath}:${vfsPath}`];
 }
 
-function buildServerArgs(instance: LocalInstance, blueprint?: string): string[] {
+export function buildServerArgs(instance: LocalInstance, blueprint?: string): string[] {
   const wpContentDir = join(instance.path, 'wp-content');
   // "Has a persisted DB" — at the db-path.php / .ht.<hex>/ location of
   // sqlite-database-integration 3.x, or the legacy .ht.sqlite.

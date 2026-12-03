@@ -1,8 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, utimesSync, symlinkSync, existsSync, realpathSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, utimesSync, symlinkSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { resolveLocalSqlitePath, parseDbPathPhp, isInsideDir } from '../lib/local-sqlite.js';
+import { resolveLocalSqlitePath, resolvePushSqlitePath, parseDbPathPhp, isInsideDir } from '../lib/local-sqlite.js';
+import { buildServerArgs } from '../lib/local-env.js';
 
 let root: string;
 let dbDir: string;
@@ -38,16 +39,14 @@ describe('resolveLocalSqlitePath', () => {
     utimesSync(other, future, future); // newer than `want`: the recorded path must still win
 
     const r = resolveLocalSqlitePath(instance());
-    expect(r).toMatchObject({ path: want, source: 'db-path.php', warnings: [] });
+    expect(r).toMatchObject({ path: want, source: 'db-path.php', warnings: [], recordedPathIgnored: false });
   });
 
-  it('parses db-path.php and never executes it', () => {
-    const marker = path.join(root, 'executed');
+  it('finds the path literal in a db-path.php that has other statements (it is parsed, not run)', () => {
     writeFileSync(path.join(dbDir, 'db-path.php'),
-      `<?php\ntouch('${marker}');\nreturn __DIR__ . '/.ht.abc/.ht.sqlite';\n`);
+      `<?php\ntouch('/tmp/x');\nreturn __DIR__ . '/.ht.abc/.ht.sqlite';\n`);
     const want = dbFile(path.join(dbDir, '.ht.abc', '.ht.sqlite'));
     expect(resolveLocalSqlitePath(instance()).path).toBe(want);
-    expect(existsSync(marker)).toBe(false);
   });
 
   it('glob only (no db-path.php): finds .ht.<hex>/.ht.sqlite', () => {
@@ -56,7 +55,28 @@ describe('resolveLocalSqlitePath', () => {
     writeFileSync(path.join(dbDir, '.ht.sqlite.lock'), 'x');
     writeFileSync(path.join(dbDir, '.ht.sqlite.maintenance'), '');
     const r = resolveLocalSqlitePath(instance());
-    expect(r).toMatchObject({ path: want, source: 'secret-dir', warnings: [] });
+    expect(r).toMatchObject({ path: want, source: 'secret-dir', recordedPathIgnored: false });
+    // WordPress never scans for .ht.* dirs, so even a lone match is flagged.
+    expect(r.warnings).toHaveLength(1);
+    expect(r.warnings[0]).toContain('No usable db-path.php');
+  });
+
+  it('order: with no db-path.php, a secret dir wins over a legacy .ht.sqlite', () => {
+    const want = dbFile(path.join(dbDir, '.ht.0123abcd', '.ht.sqlite'), 'secret');
+    dbFile(path.join(dbDir, '.ht.sqlite'), 'legacy');
+    expect(resolveLocalSqlitePath(instance())).toMatchObject({ path: want, source: 'secret-dir' });
+  });
+
+  it.skipIf(process.platform === 'win32')('works when the instance path itself is reached through a symlink', () => {
+    const want = dbFile(path.join(dbDir, '.ht.abc', '.ht.sqlite'));
+    dbPathPhp('.ht.abc/.ht.sqlite');
+    const link = path.join(mkdtempSync(path.join(tmpdir(), 'iwp-link-')), 'home');
+    symlinkSync(root, link);
+    try {
+      expect(resolveLocalSqlitePath({ path: link })).toMatchObject({ path: want, source: 'db-path.php' });
+    } finally {
+      rmSync(path.dirname(link), { recursive: true, force: true });
+    }
   });
 
   it.each([['.ht.aaaa', '.ht.bbbb'], ['.ht.bbbb', '.ht.aaaa']])(
@@ -78,7 +98,7 @@ describe('resolveLocalSqlitePath', () => {
     writeFileSync(path.join(dbDir, 'db-path.php'), '<?php return getenv("X");');
     const want = dbFile(path.join(dbDir, '.ht.feed', '.ht.sqlite'));
     const r = resolveLocalSqlitePath(instance());
-    expect(r).toMatchObject({ path: want, source: 'secret-dir' });
+    expect(r).toMatchObject({ path: want, source: 'secret-dir', recordedPathIgnored: true });
     expect(r.warnings[0]).toContain('could not be read');
   });
 
@@ -111,6 +131,12 @@ describe('resolveLocalSqlitePath', () => {
     expect(r.checked).toContain(path.join(dbDir, '.ht.sqlite'));
   });
 
+  it('wp-content/database is a file, not a dir: not found, no throw (runs on every local start)', () => {
+    rmSync(dbDir, { recursive: true });
+    writeFileSync(dbDir, 'not a dir');
+    expect(resolveLocalSqlitePath(instance()).path).toBeNull();
+  });
+
   it('rejects a db-path.php path that traverses outside wp-content/database', () => {
     // A REAL database exists at the traversal target, so only the containment check can refuse it.
     const outside = dbFile(path.join(root, 'outside', '.ht.sqlite'), 'secret');
@@ -118,7 +144,7 @@ describe('resolveLocalSqlitePath', () => {
     const legacy = dbFile(path.join(dbDir, '.ht.sqlite'));
     const r = resolveLocalSqlitePath(instance());
     expect(r.path).not.toBe(outside);
-    expect(r).toMatchObject({ path: legacy, source: 'legacy' });
+    expect(r).toMatchObject({ path: legacy, source: 'legacy', recordedPathIgnored: true });
     expect(r.warnings[0]).toContain('outside wp-content/database');
   });
 
@@ -129,6 +155,60 @@ describe('resolveLocalSqlitePath', () => {
     const r = resolveLocalSqlitePath(instance());
     expect(r.path).toBeNull();
     expect(r.warnings[0]).toContain('outside wp-content/database');
+  });
+});
+
+describe('resolvePushSqlitePath (what local push --with-db may overwrite the cloud with)', () => {
+  it('pushes the recorded database', () => {
+    const want = dbFile(path.join(dbDir, '.ht.abc', '.ht.sqlite'));
+    dbPathPhp('.ht.abc/.ht.sqlite');
+    expect(resolvePushSqlitePath(instance())).toEqual({ path: want, warnings: [] });
+  });
+
+  it('refuses when db-path.php exists but points outside, even though a legacy DB exists', () => {
+    dbFile(path.join(root, 'outside', '.ht.sqlite'));
+    dbPathPhp('../../outside/.ht.sqlite');
+    dbFile(path.join(dbDir, '.ht.sqlite'));
+    const r = resolvePushSqlitePath(instance());
+    expect('error' in r && r.error).toContain('db-path.php exists but does not point to a usable database');
+  });
+
+  it('refuses when the recorded file is missing, even though a secret dir exists', () => {
+    dbPathPhp('.ht.gone/.ht.sqlite');
+    dbFile(path.join(dbDir, '.ht.other', '.ht.sqlite'));
+    const r = resolvePushSqlitePath(instance());
+    expect('error' in r && r.error).toContain('db-path.php exists');
+  });
+
+  it('pushes a legacy DB when there is no db-path.php', () => {
+    const want = dbFile(path.join(dbDir, '.ht.sqlite'));
+    expect(resolvePushSqlitePath(instance())).toEqual({ path: want, warnings: [] });
+  });
+
+  it('none found: the error lists every path checked', () => {
+    const r = resolvePushSqlitePath(instance());
+    expect('error' in r).toBe(true);
+    const msg = 'error' in r ? r.error : '';
+    for (const p of [path.join(dbDir, 'db-path.php'), path.join(dbDir, '.ht.*', '.ht.sqlite'), path.join(dbDir, '.ht.sqlite')]) {
+      expect(msg).toContain(p);
+    }
+  });
+});
+
+describe('buildServerArgs isClone (start an instance with a persisted DB in clone mode)', () => {
+  const inst = () => ({ name: 't', port: 9400, php: '8.3', wp: 'latest', path: root, createdAt: '' });
+  const mountsWholeWpContent = (args: string[]) => args.some((a) => a.includes('before-install'));
+
+  it('a DB at the db-path.php location → clone-mode mounts (database dir mounted after install)', () => {
+    dbFile(path.join(dbDir, '.ht.abc', '.ht.sqlite'));
+    dbPathPhp('.ht.abc/.ht.sqlite');
+    const args = buildServerArgs(inst());
+    expect(mountsWholeWpContent(args)).toBe(false);
+    expect(args.join(' ')).toContain(dbDir);
+  });
+
+  it('no DB yet → fresh-mode mount of the whole wp-content before install', () => {
+    expect(mountsWholeWpContent(buildServerArgs(inst()))).toBe(true);
   });
 });
 

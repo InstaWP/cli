@@ -30,6 +30,12 @@ export interface LocalSqliteResolution {
   checked: string[];
   /** Things the user should see before we act on `path`. */
   warnings: string[];
+  /**
+   * db-path.php exists but was not what produced `path`. WP_SQLite_Storage treats
+   * db-path.php as the authority (it opens the recorded file, or migrates/creates one
+   * THERE), so any fallback result is not the database WordPress is using.
+   */
+  recordedPathIgnored: boolean;
 }
 
 const DB_FILENAME = '.ht.sqlite';
@@ -41,7 +47,7 @@ export function parseDbPathPhp(contents: string): string | null {
 }
 
 /**
- * True if `target` is `dir` itself or below it. Both must already be canonical
+ * True if `target` is strictly below `dir` (not `dir` itself). Both must already be canonical
  * (realpath'd). `p` is injectable so the Windows semantics can be tested on Linux.
  */
 export function isInsideDir(dir: string, target: string, p: path.PlatformPath = path): boolean {
@@ -60,9 +66,13 @@ function usable(candidate: string, realDbDir: string): { ok: string } | { refuse
     return { refused: 'does not exist' };
   }
   if (!isInsideDir(realDbDir, real)) return { refused: 'resolves outside wp-content/database' };
-  const st = statSync(real);
-  if (!st.isFile()) return { refused: 'is not a file' };
-  if (st.size === 0) return { refused: 'is empty' };
+  try {
+    const st = statSync(real);
+    if (!st.isFile()) return { refused: 'is not a file' };
+    if (st.size === 0) return { refused: 'is empty' };
+  } catch {
+    return { refused: 'cannot be read' };
+  }
   return { ok: real };
 }
 
@@ -73,8 +83,9 @@ export function resolveLocalSqlitePath(instance: { path: string }): LocalSqliteR
   const legacy = [path.join(dbDir, DB_FILENAME), path.join(dbDir, DB_FILENAME + '.php')];
   const checked: string[] = [];
   const warnings: string[] = [];
+  let recordedPathIgnored = false;
   const result = (p: string | null, source: LocalSqliteResolution['source']): LocalSqliteResolution =>
-    ({ path: p, source, checked, warnings });
+    ({ path: p, source, checked, warnings, recordedPathIgnored });
 
   let realDbDir: string;
   try {
@@ -87,6 +98,7 @@ export function resolveLocalSqlitePath(instance: { path: string }): LocalSqliteR
   // 1. db-path.php
   checked.push(dbPathPhp);
   if (existsSync(dbPathPhp)) {
+    recordedPathIgnored = true; // cleared below if the recorded path is used
     let rel: string | null = null;
     try {
       rel = parseDbPathPhp(readFileSync(dbPathPhp, 'utf-8'));
@@ -97,7 +109,10 @@ export function resolveLocalSqlitePath(instance: { path: string }): LocalSqliteR
       const recorded = path.join(dbDir, ...rel.split('/'));
       checked.push(recorded);
       const u = usable(recorded, realDbDir);
-      if ('ok' in u) return result(u.ok, 'db-path.php');
+      if ('ok' in u) {
+        recordedPathIgnored = false;
+        return result(u.ok, 'db-path.php');
+      }
       warnings.push(`db-path.php points to ${recorded}, which ${u.refused}; falling back.`);
     }
   }
@@ -105,7 +120,11 @@ export function resolveLocalSqlitePath(instance: { path: string }): LocalSqliteR
   // 2. .ht.*/.ht.sqlite
   checked.push(globLabel);
   const found: { path: string; mtime: number }[] = [];
-  for (const name of readdirSync(dbDir)) {
+  let names: string[] = [];
+  try {
+    names = readdirSync(dbDir);
+  } catch { /* not a directory / unreadable: nothing to glob */ }
+  for (const name of names) {
     // Non-directories (.ht.sqlite, .ht.sqlite.lock, …) fail realpath with ENOTDIR inside usable().
     if (!name.startsWith('.ht.')) continue;
     const u = usable(path.join(dbDir, name, DB_FILENAME), realDbDir);
@@ -113,7 +132,10 @@ export function resolveLocalSqlitePath(instance: { path: string }): LocalSqliteR
   }
   if (found.length > 0) {
     found.sort((a, b) => b.mtime - a.mtime);
-    if (found.length > 1) {
+    if (found.length === 1) {
+      warnings.push(`No usable db-path.php; using ${found[0].path}. ` +
+        'WordPress only opens the database db-path.php records, so check this is the site you expect.');
+    } else {
       warnings.push(`Found ${found.length} SQLite databases and no usable db-path.php; using the most recently modified:\n` +
         found.map((f, i) => `  ${i === 0 ? '→' : ' '} ${f.path} (modified ${new Date(f.mtime).toISOString()})`).join('\n'));
     }
@@ -128,4 +150,30 @@ export function resolveLocalSqlitePath(instance: { path: string }): LocalSqliteR
   }
 
   return result(null, null);
+}
+
+/**
+ * The database `local push --with-db` may overwrite the cloud with, or why it refuses.
+ * Stricter than resolveLocalSqlitePath(): when db-path.php exists but could not be
+ * used, every fallback is a file WordPress is NOT using, so pushing it would replace
+ * the cloud site with stale (or someone else's) data. Refuse rather than guess.
+ */
+export function resolvePushSqlitePath(instance: { path: string }):
+  { path: string; warnings: string[] } | { error: string; warnings: string[] } {
+  const r = resolveLocalSqlitePath(instance);
+  if (r.recordedPathIgnored) {
+    return {
+      warnings: r.warnings,
+      error: `${path.join(instance.path, 'wp-content', 'database', 'db-path.php')} exists but does not point to a usable ` +
+        'database inside wp-content/database, so the database WordPress is using cannot be determined ' +
+        'and nothing was pushed. Check that file and the .ht.* folders next to it, then retry.',
+    };
+  }
+  if (!r.path) {
+    return {
+      warnings: r.warnings,
+      error: 'No local database found. Checked:\n' + r.checked.map((p) => `  - ${p}`).join('\n'),
+    };
+  }
+  return { path: r.path, warnings: r.warnings };
 }
