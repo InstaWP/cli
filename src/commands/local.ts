@@ -35,6 +35,7 @@ import { listLocalFiles } from '../lib/sftp-sync.js';
 import { sanitizeName, defaultInstanceName, pushTargetRef, parseTablePrefix, parseSqlTableNames } from '../lib/local-instance.js';
 import { generateMysqlDump } from '../lib/sqlite-to-mysql.js';
 import { loadSqlite } from '../lib/sqlite.js';
+import { resolveLocalSqlitePath } from '../lib/local-sqlite.js';
 import { success, error, table, spinner, info, isJsonMode } from '../lib/output.js';
 import type { LocalInstance, SshConnection } from '../types.js';
 
@@ -624,7 +625,10 @@ export function registerLocalCommand(program: Command): void {
           const dbDir = join(dir, 'wp-content', 'database');
           const sqliteDbPath = join(dbDir, '.ht.sqlite');
 
-          // Clean slate for database dir
+          // Clean slate for database dir. Load-bearing: sqlite-database-integration 3.x
+          // reads the path recorded in db-path.php first and only migrates a legacy
+          // .ht.sqlite when no recorded DB exists — so a leftover db-path.php + .ht.<hex>/
+          // would make WordPress silently ignore the .ht.sqlite written below.
           if (existsSync(dbDir)) rmSync(dbDir, { recursive: true, force: true });
           mkdirSync(dbDir, { recursive: true });
 
@@ -810,11 +814,17 @@ function isShellSafeUrl(u: string): boolean {
  * (serialization-safe). Honors --dry-run / --no-backup / --force.
  */
 async function pushDatabase(instance: LocalInstance, site: any, conn: SshConnection, opts: any): Promise<'done' | 'cancelled' | 'dry'> {
-  const sqlitePath = join(instance.path, 'wp-content', 'database', '.ht.sqlite');
-  if (!existsSync(sqlitePath)) {
-    error('No local database found (expected wp-content/database/.ht.sqlite). Skipping DB push.');
+  // sqlite-database-integration 3.x keeps the DB in a secret .ht.<hex>/ dir recorded
+  // in db-path.php, not at the legacy .ht.sqlite — see resolveLocalSqlitePath().
+  const resolved = resolveLocalSqlitePath(instance);
+  for (const w of resolved.warnings) console.error(chalk.yellow('! ' + w));
+  if (!resolved.path) {
+    error('No local database found. Skipping DB push. Checked:\n' +
+      resolved.checked.map((p) => `  - ${p}`).join('\n'));
     process.exit(1);
   }
+  const sqlitePath = resolved.path;
+  info(`Local database: ${chalk.dim(sqlitePath)}`);
 
   const wpPath = remoteDocRoot(conn);
 

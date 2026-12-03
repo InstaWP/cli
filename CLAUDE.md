@@ -131,7 +131,7 @@ All commands support `--json` for machine-readable output.
 1. Export MySQL dump via SSH (`wp db export`)
 2. Strip SSH MOTD from dump output
 3. Convert MySQL → SQLite using `mysql2sqlite` (awk script)
-4. Import directly into `.ht.sqlite` via `sqlite3` CLI
+4. Import directly into `.ht.sqlite` via `better-sqlite3`, into a wiped `wp-content/database/` (the SQLite plugin migrates it into its secret dir on first boot; a leftover `db-path.php` would make WP ignore it)
 5. Rename table prefix to `wp_` (tables + meta keys + option names)
 6. Search-replace cloud URL → `http://127.0.0.1:<port>` across all tables
 7. Pull wp-content via rsync (plugins, themes, uploads)
@@ -141,6 +141,7 @@ All commands support `--json` for machine-readable output.
 
 ### DB push flow (`local push --with-db`) — SQLite → MySQL (the reverse of clone)
 Pushes the local Playground DB back to the cloud MySQL, OVERWRITING it. Implemented in `pushDatabase()` (`commands/local.ts`) + `lib/sqlite-to-mysql.ts`.
+0. Locate the local DB with `resolveLocalSqlitePath()` (`lib/local-sqlite.ts`): sqlite-database-integration 3.x stores it at `wp-content/database/.ht.<hex>/.ht.sqlite`, recorded in `db-path.php` (parsed, never executed). Order: `db-path.php` → `.ht.*/.ht.sqlite` glob (newest mtime, warns if several) → legacy `.ht.sqlite`. Also drives `isClone` in `local-env.ts`.
 1. Read local siteurl from `wp_options` (authoritative; handles port drift)
 2. Discover cloud `table_prefix` + existing tables via SSH — **MOTD-stripped** (`parseTablePrefix`/`parseSqlTableNames` in `lib/local-instance.ts`); a banner leaking in would mismatch every table → silent empty push
 3. `generateMysqlDump()`: **data-only** (`TRUNCATE`+`INSERT`, no `CREATE TABLE`) for local `wp_*` tables whose cloud-prefixed name exists on the cloud (intersection — so a missing-table TRUNCATE can't abort the import). Pins `sql_mode` (backslash escaping), `safeIntegers(true)` (no >2^53 loss), BLOB→`0x` hex (empty→`''`), byte-budgeted INSERT batching

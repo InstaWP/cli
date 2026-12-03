@@ -51,7 +51,7 @@ export function quoteIdent(name: string): string {
 }
 
 export interface DumpParams {
-  /** Path to the Playground SQLite file (…/wp-content/database/.ht.sqlite). */
+  /** Path to the Playground SQLite file (from resolveLocalSqlitePath()). */
   sqlitePath: string;
   /** The cloud site's real table prefix (e.g. `wp_`). Local tables are `wp_*`. */
   cloudPrefix: string;
