@@ -9,6 +9,7 @@ import { homedir } from 'node:os';
 import net from 'node:net';
 import chalk from 'chalk';
 import { isJsonMode } from './output.js';
+import { resolveLocalSqlitePath } from './local-sqlite.js';
 import type { LocalInstance } from '../types.js';
 
 const LOCAL_BASE_DIR = join(homedir(), '.instawp', 'local');
@@ -186,10 +187,12 @@ export function buildMountArgs(
   return [`${opts.beforeInstall ? '--mount-before-install' : '--mount'}=${hostPath}:${vfsPath}`];
 }
 
-function buildServerArgs(instance: LocalInstance, blueprint?: string): string[] {
+export function buildServerArgs(instance: LocalInstance, blueprint?: string): string[] {
   const wpContentDir = join(instance.path, 'wp-content');
+  // "Has a persisted DB" — at the db-path.php / .ht.<hex>/ location of
+  // sqlite-database-integration 3.x, or the legacy .ht.sqlite.
   const isClone = existsSync(join(instance.path, 'sqlite-import.sql')) ||
-                  existsSync(join(wpContentDir, 'database', '.ht.sqlite'));
+                  resolveLocalSqlitePath(instance).path !== null;
 
   const args = [
     'server',
