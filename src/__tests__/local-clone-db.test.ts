@@ -171,9 +171,9 @@ describe('local clone: the summary and exit code reflect the database outcome', 
     expect(text).toContain('Clone finished WITHOUT the database.');
     expect(text).toContain("Can't connect to local server through socket");
     expect(text).toContain('run-cmd timed out');
-    expect(text).toContain('instawp local clone shop --name shop-local --force');
+    expect(text).toContain('Retry: instawp local clone shop --name shop-local --force --db-api-fallback');
     expect(h.runViaApi).toHaveBeenCalledWith(42, 'wp db export --single-transaction - | gzip | base64 -w0', { timeoutSeconds: 300 });
-    expect(text).not.toContain('Or export over the API instead of SSH');
+    expect(text).not.toContain('Or fall back to the API if SSH fails');
     expect(h.startServer).not.toHaveBeenCalled();
     // The banner the failed export left behind must not have been imported.
     expect(existsSync(join(h.dir, 'wp-content', 'database', '.ht.sqlite'))).toBe(false);
@@ -278,7 +278,7 @@ describe('local clone: the summary and exit code reflect the database outcome', 
     expect(exitCode).toBe(1);
     expect(text).toContain('Clone finished WITHOUT the database.');
     expect(text).toContain('Retry: instawp local clone shop --name shop-local --force');
-    expect(text).toContain('instawp local clone shop --name shop-local --force --db-api-fallback');
+    expect(text).toContain("Or fall back to the API if SSH fails (keeps a copy of the database in the site's command log): instawp local clone shop --name shop-local --force --db-api-fallback");
     expect(text).not.toContain('Clone complete');
   });
 

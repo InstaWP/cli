@@ -486,7 +486,7 @@ export function registerLocalCommand(program: Command): void {
     .option('--no-start', 'Do not start the local site after cloning')
     .option('--force', 'Overwrite existing local instance')
     .option('--include <pattern...>', 'Include patterns for rsync (e.g. .git)')
-    .option('--db-api-fallback', 'If the SSH database export fails, retry it over the run-cmd API. The API keeps a copy of the command output (the whole database dump) in the site\'s command log.')
+    .option('--db-api-fallback', 'If the SSH database export fails, retry it over the run-cmd API. Note: the API keeps the command output, i.e. a full copy of the database, in the site\'s command log and in InstaWP\'s record of the command.')
     .action(async (cloudSiteArg: string, opts: any) => {
       requireAuth();
 
@@ -809,12 +809,12 @@ ${dbError ? chalk.bold.red('Clone finished WITHOUT the database.') : chalk.bold.
 
       if (dbError) {
         // Don't auto-start: a running site that opens wp-admin reads as success.
-        const retryCmd = `instawp local clone ${shellQuote(cloudSiteArg)} --name ${name} --force`;
+        const retryCmd = `instawp local clone ${shellQuote(cloudSiteArg)} --name ${name} --force${opts.dbApiFallback ? ' --db-api-fallback' : ''}`;
         // An export can fail transiently or over SSH only; an import failure
         // (no native SQLite, no awk, a conversion error) repeats until it's fixed.
         const retry = dbExportError
           ? `${chalk.dim('Retry:')} ${retryCmd}${opts.dbApiFallback ? '' : `
-  ${chalk.dim('Or export over the API instead of SSH:')} ${retryCmd} --db-api-fallback`}`
+  ${chalk.dim('Or fall back to the API if SSH fails')} ${chalk.dim("(keeps a copy of the database in the site's command log):")} ${retryCmd} --db-api-fallback`}`
           : `${chalk.dim('Fix the cause above, then re-run:')} ${retryCmd}`;
         console.log(`${chalk.yellow("The files were cloned, but the local site does NOT have the cloud site's posts, pages, users or settings.")}
   ${chalk.dim('Cause:')} ${dbError}
