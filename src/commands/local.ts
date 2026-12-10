@@ -486,6 +486,7 @@ export function registerLocalCommand(program: Command): void {
     .option('--no-start', 'Do not start the local site after cloning')
     .option('--force', 'Overwrite existing local instance')
     .option('--include <pattern...>', 'Include patterns for rsync (e.g. .git)')
+    .option('--db-api-fallback', 'If the SSH database export fails, retry it over the run-cmd API. The API keeps a copy of the command output (the whole database dump) in the site\'s command log.')
     .action(async (cloudSiteArg: string, opts: any) => {
       requireAuth();
 
@@ -581,10 +582,11 @@ export function registerLocalCommand(program: Command): void {
         dbSpin.fail('Database export over SSH failed: ' + err.message);
       }
 
-      // 4b. SSH export failed: retry over the run-cmd API (outside the SSH jail),
-      // the same transport as `db pull --api`. What the failed SSH export left in
-      // the dump file is never imported (see hasDump below).
-      if (dbExportError) {
+      // 4b. SSH export failed: with --db-api-fallback, retry over the run-cmd API
+      // (outside the SSH jail), the same transport as `db pull --api`. Opt-in only:
+      // run-cmd logs its whole output, i.e. a full copy of the database. What the
+      // failed SSH export left in the dump file is never imported (see hasDump).
+      if (dbExportError && opts.dbApiFallback) {
         const apiSpin = spinner('Retrying the database export via the API...');
         apiSpin.start();
         try {
@@ -807,9 +809,16 @@ ${dbError ? chalk.bold.red('Clone finished WITHOUT the database.') : chalk.bold.
 
       if (dbError) {
         // Don't auto-start: a running site that opens wp-admin reads as success.
+        const retryCmd = `instawp local clone ${shellQuote(cloudSiteArg)} --name ${name} --force`;
+        // An export can fail transiently or over SSH only; an import failure
+        // (no native SQLite, no awk, a conversion error) repeats until it's fixed.
+        const retry = dbExportError
+          ? `${chalk.dim('Retry:')} ${retryCmd}${opts.dbApiFallback ? '' : `
+  ${chalk.dim('Or export over the API instead of SSH:')} ${retryCmd} --db-api-fallback`}`
+          : `${chalk.dim('Fix the cause above, then re-run:')} ${retryCmd}`;
         console.log(`${chalk.yellow("The files were cloned, but the local site does NOT have the cloud site's posts, pages, users or settings.")}
   ${chalk.dim('Cause:')} ${dbError}
-  ${chalk.dim('Retry:')} instawp local clone ${shellQuote(cloudSiteArg)} --name ${name} --force
+  ${retry}
   ${chalk.dim('Or start it without the database:')} instawp local start ${name}
 `);
         error('Clone finished WITHOUT the database.');
@@ -853,7 +862,7 @@ function shellQuote(arg: string): string {
  * `wp db export` still comes back as a valid (empty or truncated) gzip stream.
  */
 async function exportDatabaseViaApi(siteId: number): Promise<Buffer> {
-  const r = await runViaApi(siteId, 'wp db export - | gzip | base64 -w0', { timeoutSeconds: 300 });
+  const r = await runViaApi(siteId, 'wp db export --single-transaction - | gzip | base64 -w0', { timeoutSeconds: 300 });
   // run-cmd returns stderr and stdout together, so WP-CLI errors and PHP warnings
   // come first and `base64 -w0` prints the dump as the final line.
   const errLine = r.stdout.split('\n').map(l => l.trim()).find(l => /^(PHP )?(Fatal error|Error)\b/i.test(l));

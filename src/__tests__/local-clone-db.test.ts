@@ -132,7 +132,10 @@ async function runClone(...extra: string[]): Promise<{ exitCode: number | undefi
   registerLocalCommand(program);
   let exitCode: number | undefined;
   try {
-    await program.parseAsync(['node', 'instawp', 'local', 'clone', 'shop', '--name', 'shop-local', ...extra]);
+    // `--site-arg <x>` (test-only) replaces the cloud-site argument; resolveSite is faked anyway.
+    const i = extra.indexOf('--site-arg');
+    const siteArg = i >= 0 ? extra.splice(i, 2)[1] : 'shop';
+    await program.parseAsync(['node', 'instawp', 'local', 'clone', siteArg, '--name', 'shop-local', ...extra]);
   } catch (err) {
     if (!(err instanceof ExitCalled)) throw err;
     exitCode = err.code;
@@ -161,7 +164,7 @@ describe('local clone: the summary and exit code reflect the database outcome', 
     sshExport('Welcome to the server\n', 1, 'mysqldump: Got error: 2002: "Can\'t connect to local server through socket \'/run/mysqld/mysqld.sock\'"\n');
     h.runViaApi.mockRejectedValue(new Error('run-cmd timed out'));
 
-    const { exitCode, text } = await runClone();
+    const { exitCode, text } = await runClone('--db-api-fallback');
 
     expect(exitCode).toBe(1);
     expect(text).not.toContain('Clone complete');
@@ -169,7 +172,8 @@ describe('local clone: the summary and exit code reflect the database outcome', 
     expect(text).toContain("Can't connect to local server through socket");
     expect(text).toContain('run-cmd timed out');
     expect(text).toContain('instawp local clone shop --name shop-local --force');
-    expect(h.runViaApi).toHaveBeenCalledWith(42, 'wp db export - | gzip | base64 -w0', { timeoutSeconds: 300 });
+    expect(h.runViaApi).toHaveBeenCalledWith(42, 'wp db export --single-transaction - | gzip | base64 -w0', { timeoutSeconds: 300 });
+    expect(text).not.toContain('Or export over the API instead of SSH');
     expect(h.startServer).not.toHaveBeenCalled();
     // The banner the failed export left behind must not have been imported.
     expect(existsSync(join(h.dir, 'wp-content', 'database', '.ht.sqlite'))).toBe(false);
@@ -180,7 +184,7 @@ describe('local clone: the summary and exit code reflect the database outcome', 
     sshExport('CREATE TABLE `partial_marker` (`id` int);\n', 255, 'Connection to h closed by remote host.\n');
     h.runViaApi.mockResolvedValue(apiOk(COMPLETE_DUMP));
 
-    const { exitCode, text } = await runClone('--no-start');
+    const { exitCode, text } = await runClone('--no-start', '--db-api-fallback');
 
     expect(exitCode).toBeUndefined();
     expect(text).toContain('Clone complete!');
@@ -207,7 +211,7 @@ describe('local clone: the summary and exit code reflect the database outcome', 
     sshExport('', 1, 'Error: export failed\n');
     h.runViaApi.mockResolvedValue(apiOk(body));
 
-    const { exitCode, text } = await runClone('--no-start');
+    const { exitCode, text } = await runClone('--no-start', '--db-api-fallback');
 
     expect(exitCode).toBe(1);
     expect(text).not.toContain('Clone complete');
@@ -219,7 +223,7 @@ describe('local clone: the summary and exit code reflect the database outcome', 
     sshExport('', 1, 'Error: export failed\n');
     h.runViaApi.mockResolvedValue({ stdout: 'Error: Error establishing a database connection.', exitCode: 0, raw: null });
 
-    const { exitCode, text } = await runClone('--no-start');
+    const { exitCode, text } = await runClone('--no-start', '--db-api-fallback');
 
     expect(exitCode).toBe(1);
     expect(text).toContain('Error establishing a database connection');
@@ -236,7 +240,7 @@ describe('local clone: the summary and exit code reflect the database outcome', 
       raw: null,
     });
 
-    const { exitCode, text } = await runClone('--no-start');
+    const { exitCode, text } = await runClone('--no-start', '--db-api-fallback');
 
     expect(exitCode).toBe(1);
     expect(text).toContain('the API returned an empty database dump (Error: This does not seem to be a WordPress installation.)');
@@ -248,7 +252,7 @@ describe('local clone: the summary and exit code reflect the database outcome', 
     const ok = apiOk(COMPLETE_DUMP);
     h.runViaApi.mockResolvedValue({ ...ok, stdout: 'PHP Deprecated:  Creation of dynamic property in /x.php on line 3\n' + ok.stdout });
 
-    const { exitCode, text } = await runClone('--no-start');
+    const { exitCode, text } = await runClone('--no-start', '--db-api-fallback');
 
     expect(exitCode).toBeUndefined();
     expect(text).toContain('Clone complete!');
@@ -258,18 +262,39 @@ describe('local clone: the summary and exit code reflect the database outcome', 
     sshExport('', 1, 'Error: export failed\n');
     h.runViaApi.mockResolvedValue({ ...apiOk(COMPLETE_DUMP), exitCode: 1 });
 
-    const { exitCode, text } = await runClone('--no-start');
+    const { exitCode, text } = await runClone('--no-start', '--db-api-fallback');
 
     expect(exitCode).toBe(1);
     expect(text).toContain('run-cmd exited with code 1');
     expect(text).not.toContain('Clone complete');
   });
 
+  it('without --db-api-fallback: no API call (run-cmd logs the whole dump), exit 1, hint names the flag', async () => {
+    sshExport('', 1, 'Error: export failed\n');
+
+    const { exitCode, text } = await runClone('--no-start');
+
+    expect(h.runViaApi).not.toHaveBeenCalled();
+    expect(exitCode).toBe(1);
+    expect(text).toContain('Clone finished WITHOUT the database.');
+    expect(text).toContain('Retry: instawp local clone shop --name shop-local --force');
+    expect(text).toContain('instawp local clone shop --name shop-local --force --db-api-fallback');
+    expect(text).not.toContain('Clone complete');
+  });
+
+  it('retry command quotes a site argument with spaces and quotes', async () => {
+    sshExport('', 1, 'Error: export failed\n');
+
+    const { text } = await runClone('--no-start', '--site-arg', "Bob's Shop");
+
+    expect(text).toContain(`instawp local clone 'Bob'\\''s Shop' --name shop-local --force`);
+  });
+
   it('SSH export exits 0 with an empty dump: treated as a failure and retried over the API', async () => {
     sshExport('', 0);
     h.runViaApi.mockRejectedValue(new Error('Request failed with status code 500'));
 
-    const { exitCode, text } = await runClone('--no-start');
+    const { exitCode, text } = await runClone('--no-start', '--db-api-fallback');
 
     expect(h.runViaApi).toHaveBeenCalledTimes(1);
     expect(exitCode).toBe(1);
@@ -288,6 +313,8 @@ describe('local clone: the summary and exit code reflect the database outcome', 
     expect(text).toContain('Clone finished WITHOUT the database.');
     expect(text).toContain('could not be imported');
     expect(text).toContain('no such table: wp_options');
+    expect(text).toContain('Fix the cause above, then re-run: instawp local clone shop --name shop-local --force');
+    expect(text).not.toContain('Retry:');
     expect(h.startServer).not.toHaveBeenCalled();
   });
 
