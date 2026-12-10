@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
+import { gunzipSync } from 'node:zlib';
 import chalk from 'chalk';
 import open from 'open';
 import { resolveFromModule } from '../lib/paths.js';
@@ -27,6 +28,7 @@ import {
   ensureAutoLogin,
 } from '../lib/local-env.js';
 import { requireAuth, getClient } from '../lib/api.js';
+import { runViaApi } from '../lib/api-exec.js';
 import { resolveSite } from '../lib/site-resolver.js';
 import { ensureSshAccess } from '../lib/ssh-keys.js';
 import { remoteDocRoot } from '../lib/paths.js';
@@ -549,8 +551,11 @@ export function registerLocalCommand(program: Command): void {
       // 3. Get SSH access
       const conn = await ensureSshAccess(site.id);
 
-      // 4. Export database from cloud
+      // 4. Export database from cloud. Track the outcome explicitly: the dump file
+      // is created before the remote command runs, so after a failed export it can
+      // hold a partial dump or just the SSH banner — its size proves nothing.
       const dumpPath = join(dir, 'database.sql');
+      let dbExportError: string | null = null;
       const dbSpin = spinner('Exporting database...');
       dbSpin.start();
       try {
@@ -561,14 +566,36 @@ export function registerLocalCommand(program: Command): void {
           dumpPath,
         );
         if (exitCode !== 0) {
-          dbSpin.fail('Database export failed (will start with fresh DB)');
-          if (stderr) info(stderr.trim());
+          dbExportError = lastLine(stderr).slice(0, 300) || `wp db export exited with code ${exitCode}`;
+          dbSpin.fail('Database export over SSH failed');
+          if (stderr.trim()) info(stderr.trim());
+        } else if (!existsSync(dumpPath) || statSync(dumpPath).size === 0) {
+          dbExportError = 'wp db export returned an empty dump';
+          dbSpin.fail('Database export over SSH returned an empty dump');
         } else {
           const size = statSync(dumpPath).size;
           dbSpin.succeed(`Database exported (${(size / 1024 / 1024).toFixed(1)} MB)`);
         }
       } catch (err: any) {
-        dbSpin.fail('Database export failed: ' + err.message);
+        dbExportError = err.message;
+        dbSpin.fail('Database export over SSH failed: ' + err.message);
+      }
+
+      // 4b. SSH export failed: retry over the run-cmd API (outside the SSH jail),
+      // the same transport as `db pull --api`. What the failed SSH export left in
+      // the dump file is never imported (see hasDump below).
+      if (dbExportError) {
+        const apiSpin = spinner('Retrying the database export via the API...');
+        apiSpin.start();
+        try {
+          writeFileSync(dumpPath, await exportDatabaseViaApi(site.id));
+          apiSpin.succeed(`Database exported via API (${(statSync(dumpPath).size / 1024 / 1024).toFixed(1)} MB)`);
+          dbExportError = null;
+        } catch (err: any) {
+          const apiReason = err.response?.data?.message || err.message;
+          apiSpin.fail('Database export via API failed: ' + apiReason);
+          dbExportError = `SSH export: ${dbExportError}; API export: ${apiReason}`;
+        }
       }
 
       // 5. Pull wp-content via rsync
@@ -613,7 +640,7 @@ export function registerLocalCommand(program: Command): void {
       ensureAutoLogin(instance);
 
       // 7. Convert MySQL dump → SQLite, import directly, fix URLs and table prefix
-      const hasDump = existsSync(dumpPath) && statSync(dumpPath).size > 0;
+      const hasDump = !dbExportError && existsSync(dumpPath) && statSync(dumpPath).size > 0;
       let adminUsername = 'admin';
       let dbImportError: string | null = null;
       if (hasDump) {
@@ -759,16 +786,16 @@ export function registerLocalCommand(program: Command): void {
       writeFileSync(join(muDir, '0-suppress-errors.php'),
         "<?php\nerror_reporting(E_ERROR | E_PARSE);\n@ini_set('display_errors', '0');\n");
 
-      // Never report a plain success when the site came across without its content.
-      const header = dbImportError
-        ? `${chalk.bold.yellow('Clone complete — but the database was NOT imported.')}
-  ${chalk.yellow("The local site won't have the cloud site's posts, pages or settings.")}
-  ${chalk.dim('Reason:')} ${dbImportError}
-`
-        : chalk.bold.green('Clone complete!');
+      // Never report success when the site came across without its content: the
+      // final lines and the exit code must both say so, so scripts and CI see it.
+      const dbError = dbExportError
+        ? `the database could not be exported from the cloud site (${dbExportError})`
+        : dbImportError
+          ? `the database could not be imported (${dbImportError})`
+          : null;
 
       console.log(`
-${header}
+${dbError ? chalk.bold.red('Clone finished WITHOUT the database.') : chalk.bold.green('Clone complete!')}
 
   ${chalk.dim('Name:')}        ${name}
   ${chalk.dim('PHP:')}         ${instance.php}
@@ -777,6 +804,17 @@ ${header}
   ${chalk.dim('Data:')}        ${chalk.dim(dir)}
   ${chalk.dim('Admin:')}       ${adminUsername}
 `);
+
+      if (dbError) {
+        // Don't auto-start: a running site that opens wp-admin reads as success.
+        console.log(`${chalk.yellow("The files were cloned, but the local site does NOT have the cloud site's posts, pages, users or settings.")}
+  ${chalk.dim('Cause:')} ${dbError}
+  ${chalk.dim('Retry:')} instawp local clone ${shellQuote(cloudSiteArg)} --name ${name} --force
+  ${chalk.dim('Or start it without the database:')} instawp local start ${name}
+`);
+        error('Clone finished WITHOUT the database.');
+        process.exit(1);
+      }
 
       if (opts.start !== false) {
         printUrls(port);
@@ -795,6 +833,42 @@ ${header}
         info(`Start with: instawp local start ${name}`);
       }
     });
+}
+
+/** Last non-empty line of a command's output. */
+function lastLine(text: string): string {
+  const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
+  return lines[lines.length - 1] || '';
+}
+
+/** Quote a user-typed argument for a copy-pasteable retry command. */
+function shellQuote(arg: string): string {
+  return /^[\w.@:/-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * Export the cloud database over the run-cmd API (no SSH) — the transport
+ * `db pull --api` uses. Returns the SQL. Throws unless it is a complete dump:
+ * the remote pipeline's exit status is base64's, so a failed or interrupted
+ * `wp db export` still comes back as a valid (empty or truncated) gzip stream.
+ */
+async function exportDatabaseViaApi(siteId: number): Promise<Buffer> {
+  const r = await runViaApi(siteId, 'wp db export - | gzip | base64 -w0', { timeoutSeconds: 300 });
+  // run-cmd returns stderr and stdout together, so WP-CLI errors and PHP warnings
+  // come first and `base64 -w0` prints the dump as the final line.
+  const errLine = r.stdout.split('\n').map(l => l.trim()).find(l => /^(PHP )?(Fatal error|Error)\b/i.test(l));
+  const fail = (msg: string) => new Error(errLine ? `${msg} (${errLine.slice(0, 300)})` : msg);
+  if (r.exitCode !== 0) throw fail(`run-cmd exited with code ${r.exitCode}`);
+  const gz = Buffer.from(lastLine(r.stdout), 'base64');
+  if (gz.length < 2 || gz[0] !== 0x1f || gz[1] !== 0x8b) {
+    throw fail('no database dump in the API response');
+  }
+  const sql = gunzipSync(gz);
+  // mysqldump/mariadb-dump end every complete dump with this comment.
+  if (!/-- Dump completed/.test(sql.subarray(Math.max(0, sql.length - 1024)).toString('utf-8'))) {
+    throw fail(sql.length ? 'the database dump from the API is incomplete' : 'the API returned an empty database dump');
+  }
+  return sql;
 }
 
 /** True if a URL is a plain http(s) URL safe to embed in a single-quoted shell arg. */
