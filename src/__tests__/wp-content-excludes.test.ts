@@ -29,6 +29,10 @@ const FILES = [
   'plugins/query-monitor/wp-content/db.php',
   'plugins/acme/mu-plugins/loader.php',
   'uploads/2026/12/photo.jpg',
+  'uploads/backupbuddy_backups/site.zip',
+  'uploads/cache/thumb.jpg',
+  'plugins/backuply/backuply.php',
+  'plugins/acme/cache/Store.php',
 ];
 
 let src: string;
@@ -81,7 +85,8 @@ function rsyncTransfers(excludes: string[], includes: string[] = []): string[] {
 
 const without = (...drop: string[]) => FILES.filter(f => !drop.includes(f)).sort();
 
-const CLONE_EXPECTED = without('cache/page.html', 'upgrade/tmp.zip', 'wflogs/attack.php', 'backup-2026/site.zip', 'backups/db.sql');
+const CLONE_EXPECTED = without('cache/page.html', 'upgrade/tmp.zip', 'wflogs/attack.php', 'backup-2026/site.zip', 'backups/db.sql',
+  'uploads/backupbuddy_backups/site.zip', 'uploads/cache/thumb.jpg');
 const LOCAL_ONLY_EXPECTED = without('database/.ht.sqlite', 'db.php', 'mu-plugins/local.php');
 
 describe('local clone wp-content excludes (FS#5811)', () => {
@@ -106,7 +111,8 @@ describe('local clone wp-content excludes (FS#5811)', () => {
   });
 
   it('an --include still overrides a default exclude, identically on both transports', () => {
-    const expected = without('upgrade/tmp.zip', 'wflogs/attack.php', 'backup-2026/site.zip', 'backups/db.sql');
+    const expected = without('upgrade/tmp.zip', 'wflogs/attack.php', 'backup-2026/site.zip', 'backups/db.sql',
+      'uploads/backupbuddy_backups/site.zip', 'uploads/cache/thumb.jpg');
     expect(sftpTransfers([...CLONE_WP_CONTENT_EXCLUDES], ['/cache'])).toEqual(expected);
     if (hasRsync) expect(rsyncTransfers([...CLONE_WP_CONTENT_EXCLUDES], ['/cache'])).toEqual(expected);
   });

@@ -3,17 +3,58 @@
  * prefix, refuse multisite networks, and normalize an imported SQLite DB to the
  * `wp_` prefix the local Playground site uses — atomically.
  *
- * Pure apart from the better-sqlite3 handle passed in; no network, no fs.
+ * No network. better-sqlite3 is passed in, never imported (it is optional).
  */
+import { closeSync, openSync, readSync } from 'node:fs';
 import type Database from 'better-sqlite3';
+
+const CREATE_TABLE_RE = /^CREATE TABLE(?: IF NOT EXISTS)?\s+`([^`]+)`/gm;
 
 /** Table names a MySQL dump creates, in dump order. */
 export function dumpTableNames(sql: string): string[] {
+  return Array.from(sql.matchAll(CREATE_TABLE_RE), m => m[1]);
+}
+
+/**
+ * Same as dumpTableNames, but streams the file in chunks, so a dump larger than
+ * V8's maximum string length (~512 MB) doesn't throw ERR_STRING_TOO_LONG.
+ */
+export function dumpTableNamesFromFile(path: string): string[] {
   const names: string[] = [];
-  const re = /^CREATE TABLE(?: IF NOT EXISTS)?\s+`([^`]+)`/gm;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(sql)) !== null) names.push(m[1]);
+  const fd = openSync(path, 'r');
+  try {
+    const buf = Buffer.alloc(1024 * 1024);
+    let carry = '';
+    let skipping = false; // inside an over-long line (a big INSERT): drop it up to its newline
+    let n: number;
+    while ((n = readSync(fd, buf, 0, buf.length, null)) > 0) {
+      let text = carry + buf.toString('latin1', 0, n);
+      if (skipping) {
+        const nl = text.indexOf('\n');
+        if (nl < 0) { carry = ''; continue; }
+        text = text.slice(nl + 1);
+        skipping = false;
+      }
+      const cut = text.lastIndexOf('\n');
+      if (cut >= 0) names.push(...dumpTableNames(text.slice(0, cut + 1)));
+      carry = cut >= 0 ? text.slice(cut + 1) : text;
+      if (carry.length > 64 * 1024) { carry = ''; skipping = true; }
+    }
+    if (!skipping) names.push(...dumpTableNames(carry));
+  } finally {
+    closeSync(fd);
+  }
   return names;
+}
+
+/**
+ * True if `wp config get MULTISITE` stdout (possibly behind an SSH MOTD) says
+ * the constant is on. The command exits non-zero when it is not defined.
+ */
+export function multisiteConstantOn(stdout: string): boolean {
+  const lines = stdout.split('\n').map(l => l.trim()).filter(Boolean);
+  const last = (lines[lines.length - 1] ?? '').toLowerCase();
+  return last === '1' || last === 'true';
 }
 
 /**
@@ -76,13 +117,18 @@ export function normalizeClonedDb(db: Database.Database, opts: NormalizeOptions)
         .map(t => `ALTER TABLE \`${t}\` RENAME TO \`wp_${t.substring(prefix.length)}\``);
       if (renames.length) db.exec(renames.join(';\n') + ';');
 
-      // Rename meta keys and option names that contain the old prefix
-      db.prepare(
-        'UPDATE wp_usermeta SET meta_key = REPLACE(meta_key, ?, ?) WHERE meta_key LIKE ?',
-      ).run(prefix, 'wp_', prefix + '%');
-      db.prepare(
-        'UPDATE wp_options SET option_name = REPLACE(option_name, ?, ?) WHERE option_name LIKE ?',
-      ).run(prefix, 'wp_', prefix + '%');
+      // Rewrite the LEADING prefix of meta keys / option names ({prefix}capabilities,
+      // {prefix}user_roles …). Not REPLACE (rewrites every occurrence) and not
+      // LIKE (`_` is a wildcard). An empty prefix has nothing to rewrite.
+      if (prefix !== '') {
+        const args = [prefix.length + 1, prefix.length, prefix];
+        db.prepare(
+          "UPDATE wp_usermeta SET meta_key = 'wp_' || substr(meta_key, ?) WHERE substr(meta_key, 1, ?) = ?",
+        ).run(...args);
+        db.prepare(
+          "UPDATE wp_options SET option_name = 'wp_' || substr(option_name, ?) WHERE substr(option_name, 1, ?) = ?",
+        ).run(...args);
+      }
     }
 
     // Search-replace old cloud URL → localhost (bound params: no SQL injection)

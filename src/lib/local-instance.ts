@@ -26,7 +26,13 @@ export function defaultInstanceName(site: { id: number; name?: string; sub_domai
  * `cache` also matched every nested dir named `cache`, which dropped Divi's
  * `themes/Divi/core/components/cache/` and fataled the clone (FS#5811).
  */
-export const CLONE_WP_CONTENT_EXCLUDES: readonly string[] = ['/cache', '/upgrade', '/wflogs', '/backup*'];
+export const CLONE_WP_CONTENT_EXCLUDES: readonly string[] = [
+  '/cache', '/upgrade', '/wflogs', '/backup*',
+  // Backup archives and caches that plugins write under uploads/
+  // (BackupBuddy's backupbuddy_backups, BackupGuard's backup-guard …).
+  // The old unanchored patterns caught these too; keep skipping them.
+  '/uploads/backup*', '/uploads/cache',
+];
 
 /**
  * Local-only paths at the wp-content root that `local push`/`local pull` never

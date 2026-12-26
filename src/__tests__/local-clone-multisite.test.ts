@@ -16,11 +16,12 @@ const h = vi.hoisted(() => ({
   deleteInstanceDir: vi.fn(),
   removeLocalInstance: vi.fn(),
   getLocalInstance: vi.fn(),
+  getLocalInstances: vi.fn((): Record<string, unknown> => ({})),
 }));
 
 vi.mock('../lib/api.js', () => ({ requireAuth: vi.fn(), getClient: vi.fn() }));
 vi.mock('../lib/config.js', () => ({
-  getLocalInstances: () => ({}),
+  getLocalInstances: h.getLocalInstances,
   getLocalInstance: h.getLocalInstance,
   setLocalInstance: vi.fn(),
   removeLocalInstance: h.removeLocalInstance,
@@ -88,24 +89,37 @@ function dump(tables: string[], rows: string): string {
 const CORE = ['comments', 'options', 'postmeta', 'posts', 'usermeta', 'users'];
 
 // The FS#5811 shape: blog 2's `abc_2_options` sorts (and imports) before `abc_options`.
+const MULTISITE_TABLES_FOR_DUMP = [...CORE.map(t => 'abc_' + t), ...['comments', 'options', 'postmeta', 'posts'].map(t => 'abc_2_' + t), 'abc_blogs', 'abc_site', 'abc_sitemeta'];
 const MULTISITE_DUMP = dump(
-  [...CORE.map(t => 'abc_' + t), ...['comments', 'options', 'postmeta', 'posts'].map(t => 'abc_2_' + t), 'abc_blogs', 'abc_site', 'abc_sitemeta'],
+  MULTISITE_TABLES_FOR_DUMP,
   "INSERT INTO `abc_users` VALUES (1,'boss');\nINSERT INTO `abc_usermeta` VALUES (1,1,'abc_capabilities','a:1:{s:13:\"administrator\";b:1;}');",
 );
 
 // Single site, random prefix, with a plugin `xyz_e_options` table that sorts before `xyz_options`.
-const SINGLE_DUMP = dump(
-  [...CORE.map(t => 'xyz_' + t), 'xyz_e_options'],
+const SINGLE_TABLES = [...CORE.map(t => 'xyz_' + t), 'xyz_e_options'];
+const SINGLE_ROWS =
   "INSERT INTO `xyz_options` VALUES (1,'siteurl','https://net.example.test'),(2,'home','https://net.example.test'),(3,'xyz_user_roles','r');\n" +
-  "INSERT INTO `xyz_users` VALUES (1,'boss');\nINSERT INTO `xyz_usermeta` VALUES (1,1,'xyz_capabilities','a:1:{s:13:\"administrator\";b:1;}');",
-);
+  "INSERT INTO `xyz_users` VALUES (1,'boss');\nINSERT INTO `xyz_usermeta` VALUES (1,1,'xyz_capabilities','a:1:{s:13:\"administrator\";b:1;}');";
+const SINGLE_DUMP = dump(SINGLE_TABLES, SINGLE_ROWS);
 
-function remote(dumpSql: string, prefixStdout = 'Welcome to InstaWP\n') {
+/**
+ * Fake the remote: the dump `wp db export` writes, what `wp config get table_prefix`
+ * prints, and `wp config get MULTISITE` (undefined → exit 1, like WP-CLI).
+ */
+function remote(dumpSql: string, prefixStdout = 'Welcome to InstaWP\n', multisite: string | null = null) {
   h.execViaSshToFile.mockImplementation((_c: unknown, _cmd: string, path: string) => {
     writeFileSync(path, dumpSql);
     return { exitCode: 0, stderr: '' };
   });
-  h.execViaSsh.mockReturnValue({ stdout: prefixStdout, stderr: '', exitCode: 0 });
+  h.execViaSsh.mockImplementation((_c: unknown, cmd: string) => {
+    if (cmd.endsWith('wp config get MULTISITE')) {
+      return multisite === null
+        ? { stdout: 'Welcome to InstaWP\n', stderr: "Error: The constant or variable 'MULTISITE' is not defined in the 'wp-config.php' file.", exitCode: 1 }
+        : { stdout: 'Welcome to InstaWP\n' + multisite + '\n', stderr: '', exitCode: 0 };
+    }
+    if (cmd.endsWith('wp config get table_prefix')) return { stdout: prefixStdout, stderr: '', exitCode: 0 };
+    throw new Error('unexpected ssh command: ' + cmd);
+  });
 }
 
 async function runClone(...extra: string[]): Promise<{ exitCode: number | undefined; text: string }> {
@@ -130,7 +144,10 @@ describe('local clone: table prefix + multisite (FS#5811)', () => {
   beforeEach(() => {
     h.dir = mkdtempSync(join(tmpdir(), 'iwp-clone-ms-'));
     h.out = [];
-    for (const f of [h.execViaSshToFile, h.execViaSsh, h.syncFiles, h.deleteInstanceDir, h.removeLocalInstance]) f.mockClear();
+    for (const f of [h.execViaSshToFile, h.execViaSsh, h.syncFiles, h.deleteInstanceDir, h.removeLocalInstance]) f.mockReset();
+    h.syncFiles.mockImplementation(async () => 0);
+    h.getLocalInstances.mockReset();
+    h.getLocalInstances.mockImplementation(() => ({}));
     vi.spyOn(process, 'exit').mockImplementation(((code?: number) => { throw new ExitCalled(code); }) as any);
     vi.spyOn(console, 'log').mockImplementation((...a: unknown[]) => { h.out.push(a.join(' ')); });
     vi.spyOn(console, 'error').mockImplementation((...a: unknown[]) => { h.out.push(a.join(' ')); });
@@ -158,11 +175,54 @@ describe('local clone: table prefix + multisite (FS#5811)', () => {
     remote(MULTISITE_DUMP);
     h.execViaSsh.mockReturnValue({ stdout: '', stderr: 'Error', exitCode: 1 });
 
-    const { exitCode } = await runClone();
+    const { exitCode, text } = await runClone();
 
     expect(exitCode).toBe(1);
+    expect(text).toContain('local instance "net-local" was removed');
     expect(h.syncFiles).not.toHaveBeenCalled();
     expect(existsSync(sqlitePath())).toBe(false);
+  });
+
+  it('MULTISITE constant on: refused before any instance is created, deleted (--force) or exported', async () => {
+    remote(MULTISITE_DUMP, 'abc_\n', '1');
+    h.getLocalInstances.mockReturnValueOnce({ 'net-local': { name: 'net-local', port: 9400, path: '/keep/me' } });
+
+    const { exitCode, text } = await runClone('--force');
+
+    expect(exitCode).toBe(1);
+    expect(text).toContain("doesn't support multisite networks yet. Nothing was cloned.");
+    expect(h.execViaSshToFile).not.toHaveBeenCalled();
+    expect(h.syncFiles).not.toHaveBeenCalled();
+    expect(h.deleteInstanceDir).not.toHaveBeenCalled();
+    expect(h.removeLocalInstance).not.toHaveBeenCalled();
+  });
+
+  it('a multisite next to a SHORTER leftover single-site table set is still refused (uses the remote prefix)', async () => {
+    remote(dump([...MULTISITE_TABLES_FOR_DUMP, 'ab_usermeta', 'ab_users'], ''), 'abc_\n');
+
+    const { exitCode, text } = await runClone();
+
+    expect(exitCode).toBe(1);
+    expect(text).toContain('local instance "net-local" was removed');
+    expect(h.syncFiles).not.toHaveBeenCalled();
+    expect(existsSync(sqlitePath())).toBe(false);
+  });
+
+  it('single site next to a SHORTER leftover table set: clones the live prefix the remote reports', async () => {
+    remote(dump([...SINGLE_TABLES, 'ab_usermeta', 'ab_users'], SINGLE_ROWS), 'Welcome\nxyz_\n');
+
+    const { exitCode, text } = await runClone();
+
+    expect(exitCode).toBeUndefined();
+    expect(text).toContain('admin: boss');
+    const Database = (await import('better-sqlite3')).default;
+    const db = new Database(sqlitePath(), { readonly: true });
+    try {
+      expect(db.prepare("SELECT option_value FROM wp_options WHERE option_name='siteurl'").get()).toEqual({ option_value: 'http://127.0.0.1:9555' });
+      expect(db.prepare("SELECT name FROM sqlite_master WHERE name='ab_users'").get()).toEqual({ name: 'ab_users' });
+    } finally {
+      db.close();
+    }
   });
 
   it('single site: uses the remote table prefix, renames every table to wp_, logs in as the real admin', async () => {
@@ -197,6 +257,7 @@ describe('local clone: table prefix + multisite (FS#5811)', () => {
     expect(args).toEqual([
       '--include=themes/Divi/core/components/cache',
       '--exclude=/cache', '--exclude=/upgrade', '--exclude=/wflogs', '--exclude=/backup*',
+      '--exclude=/uploads/backup*', '--exclude=/uploads/cache',
     ]);
   });
 });

@@ -33,7 +33,7 @@ import { remoteDocRoot } from '../lib/paths.js';
 import { syncFiles, execViaSsh, execViaSshToFile, scpUpload } from '../lib/ssh-connection.js';
 import { listLocalFiles } from '../lib/sftp-sync.js';
 import { sanitizeName, defaultInstanceName, pushTargetRef, parseTablePrefix, parseSqlTableNames, CLONE_WP_CONTENT_EXCLUDES, LOCAL_ONLY_WP_CONTENT } from '../lib/local-instance.js';
-import { dumpTableNames, resolveBasePrefix, isMultisiteNetwork, normalizeClonedDb, MULTISITE_NOT_SUPPORTED } from '../lib/clone-db.js';
+import { dumpTableNamesFromFile, multisiteConstantOn, resolveBasePrefix, isMultisiteNetwork, normalizeClonedDb, MULTISITE_NOT_SUPPORTED } from '../lib/clone-db.js';
 import { generateMysqlDump } from '../lib/sqlite-to-mysql.js';
 import { loadSqlite } from '../lib/sqlite.js';
 import { success, error, table, spinner, info, isJsonMode } from '../lib/output.js';
@@ -508,6 +508,15 @@ export function registerLocalCommand(program: Command): void {
         info(chalk.yellow("The site's files will be cloned, but its database can't be imported. ") + err.message);
       }
 
+      // SSH access, then refuse a multisite network before anything local is
+      // created or (with --force) deleted (FS#5811). Step 4b re-checks the dump.
+      const conn = await ensureSshAccess(site.id);
+      const msRes = execViaSsh(conn, `cd ${remoteDocRoot(conn)} && wp config get MULTISITE`);
+      if (msRes.exitCode === 0 && multisiteConstantOn(msRes.stdout)) {
+        error(`${MULTISITE_NOT_SUPPORTED} Nothing was cloned.`);
+        process.exit(1);
+      }
+
       // 2. Create local instance
       const instances = getLocalInstances();
       const name = opts.name ? sanitizeName(opts.name) : defaultInstanceName(site);
@@ -542,9 +551,6 @@ export function registerLocalCommand(program: Command): void {
       setLocalInstance(instance);
       success(`Local instance "${name}" created`);
 
-      // 3. Get SSH access
-      const conn = await ensureSshAccess(site.id);
-
       // 4. Export database from cloud
       const dumpPath = join(dir, 'database.sql');
       const dbSpin = spinner('Exporting database...');
@@ -570,8 +576,11 @@ export function registerLocalCommand(program: Command): void {
       // 4b. Find the real table prefix, and refuse a multisite network now —
       // before pulling files or writing any database (FS#5811).
       let configuredPrefix = '';
-      if (existsSync(dumpPath) && statSync(dumpPath).size > 0) {
-        const dumpTables = dumpTableNames(readFileSync(dumpPath, 'utf-8'));
+      let dumpTables: string[] = [];
+      try {
+        if (existsSync(dumpPath) && statSync(dumpPath).size > 0) dumpTables = dumpTableNamesFromFile(dumpPath);
+      } catch { /* unreadable dump: normalizeClonedDb still refuses multisite at import */ }
+      if (dumpTables.length) {
         const prefixRes = execViaSsh(conn, `cd ${remoteDocRoot(conn)} && wp config get table_prefix`);
         configuredPrefix = prefixRes.exitCode === 0 ? parseTablePrefix(prefixRes.stdout, '') : '';
         const basePrefix = resolveBasePrefix(dumpTables, configuredPrefix);

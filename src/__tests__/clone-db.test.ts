@@ -1,7 +1,12 @@
 import { describe, it, expect } from 'vitest';
 import Database from 'better-sqlite3';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   dumpTableNames,
+  dumpTableNamesFromFile,
+  multisiteConstantOn,
   resolveBasePrefix,
   isMultisiteNetwork,
   normalizeClonedDb,
@@ -21,6 +26,36 @@ describe('dumpTableNames', () => {
     const sql = 'DROP TABLE IF EXISTS `abc_2_options`;\nCREATE TABLE `abc_2_options` (\n x int);\n' +
       'INSERT INTO `abc_users` VALUES (1);\nCREATE TABLE IF NOT EXISTS `abc_options` (x int);\n';
     expect(dumpTableNames(sql)).toEqual(['abc_2_options', 'abc_options']);
+  });
+});
+
+describe('dumpTableNamesFromFile', () => {
+  it('streams a dump with lines longer than the chunk, and a CREATE TABLE across a chunk boundary', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'iwp-dumpnames-'));
+    try {
+      // mysqldump escapes newlines inside values (`\\n`), so a row is one physical line.
+      const big = "INSERT INTO `t_posts` VALUES (1,'" + 'x'.repeat(3 * 1024 * 1024) + "\\nCREATE TABLE `fake`');\n";
+      // Pad so the next CREATE TABLE line straddles the 1 MiB chunk boundary.
+      const head = 'CREATE TABLE `t_users` (id int);\n';
+      const pad = '-- ' + 'p'.repeat(1024 * 1024 - head.length - 3 - 10) + '\n';
+      const sql = head + pad + 'CREATE TABLE `t_usermeta` (id int);\n' + big + 'CREATE TABLE `t_options` (id int);';
+      const f = join(dir, 'd.sql');
+      writeFileSync(f, sql, 'latin1');
+      expect(dumpTableNamesFromFile(f)).toEqual(['t_users', 't_usermeta', 't_options']);
+      expect(dumpTableNames(sql)).toEqual(['t_users', 't_usermeta', 't_options']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('multisiteConstantOn', () => {
+  it('reads the last line of wp config get MULTISITE', () => {
+    expect(multisiteConstantOn('Welcome\n1\n')).toBe(true);
+    expect(multisiteConstantOn('true')).toBe(true);
+    expect(multisiteConstantOn('Welcome\n\n')).toBe(false);
+    expect(multisiteConstantOn('0')).toBe(false);
+    expect(multisiteConstantOn('')).toBe(false);
   });
 });
 
@@ -93,6 +128,14 @@ describe('normalizeClonedDb', () => {
     expect(db.prepare("SELECT option_value FROM wp_options WHERE option_name='siteurl'").get()).toEqual({ option_value: OPTS.localUrl });
     expect(db.prepare("SELECT option_name FROM wp_options WHERE option_id=3").get()).toEqual({ option_name: 'wp_user_roles' });
     expect(db.prepare("SELECT post_content FROM wp_posts").get()).toEqual({ post_content: 'see http://127.0.0.1:9400/x' });
+  });
+
+  it('rewrites only the LEADING prefix of meta keys and option names', () => {
+    const db = makeSite('ab_');
+    db.exec("INSERT INTO ab_usermeta VALUES (2,1,'ab_x_ab_y','v'),(3,1,'abXcap','v')");
+    normalizeClonedDb(db, OPTS);
+    const keys = (db.prepare('SELECT meta_key FROM wp_usermeta ORDER BY umeta_id').all() as { meta_key: string }[]).map(r => r.meta_key);
+    expect(keys).toEqual(['wp_capabilities', 'wp_x_ab_y', 'abXcap']);
   });
 
   it('refuses a multisite network before changing anything', () => {

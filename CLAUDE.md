@@ -132,9 +132,9 @@ All commands support `--json` for machine-readable output.
 2. Strip SSH MOTD from dump output
 3. Convert MySQL → SQLite using `mysql2sqlite` (awk script)
 4. Import directly into `.ht.sqlite` via `sqlite3` CLI
-5. Rename table prefix to `wp_` (tables + meta keys + option names), in ONE SQLite transaction (`normalizeClonedDb`, `lib/clone-db.ts`). The base prefix is the remote `wp config get table_prefix` when the dump's tables back it up, else the shortest P with both `P+users` and `P+usermeta` — never "the first `*_options` table", which on a multisite is a subsite's `P2_options` (FS#5811). **Multisite networks are refused** (`P+blogs`/`P+sitemeta` in the dump) right after the export, before any file pull or DB write, and the half-made instance is removed.
+5. Rename table prefix to `wp_` (tables + meta keys + option names), in ONE SQLite transaction (`normalizeClonedDb`, `lib/clone-db.ts`). The base prefix is the remote `wp config get table_prefix` when the dump's tables back it up, else the shortest P with both `P+users` and `P+usermeta` — never "the first `*_options` table", which on a multisite is a subsite's `P2_options` (FS#5811). **Multisite networks are refused** twice: `wp config get MULTISITE` right after SSH access, before any instance is created or `--force`-deleted; then `P+blogs`/`P+sitemeta` in the dump (streamed, so a >512 MB dump can't hit V8's string limit) right after the export, before any file pull or DB write, removing the half-made instance.
 6. Search-replace cloud URL → `http://127.0.0.1:<port>` across all tables
-7. Pull wp-content via rsync (plugins, themes, uploads), skipping `CLONE_WP_CONTENT_EXCLUDES` (`/cache`, `/upgrade`, `/wflogs`, `/backup*`) — root-anchored, so a theme's own `cache/` source dir (Divi) is kept
+7. Pull wp-content via rsync (plugins, themes, uploads), skipping `CLONE_WP_CONTENT_EXCLUDES` (`/cache`, `/upgrade`, `/wflogs`, `/backup*`, `/uploads/backup*`, `/uploads/cache`) — root-anchored, so a theme's own `cache/` source dir (Divi) is kept
 8. Pull non-core root files (CLAUDE.md, .htaccess, etc.)
 9. Generate blueprint with `WP_SQLITE_AST_DRIVER=true` + `login` step with actual admin username
 10. Write error suppression mu-plugin
