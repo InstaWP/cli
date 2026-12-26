@@ -32,7 +32,8 @@ import { ensureSshAccess } from '../lib/ssh-keys.js';
 import { remoteDocRoot } from '../lib/paths.js';
 import { syncFiles, execViaSsh, execViaSshToFile, scpUpload } from '../lib/ssh-connection.js';
 import { listLocalFiles } from '../lib/sftp-sync.js';
-import { sanitizeName, defaultInstanceName, pushTargetRef, parseTablePrefix, parseSqlTableNames } from '../lib/local-instance.js';
+import { sanitizeName, defaultInstanceName, pushTargetRef, parseTablePrefix, parseSqlTableNames, CLONE_WP_CONTENT_EXCLUDES, LOCAL_ONLY_WP_CONTENT } from '../lib/local-instance.js';
+import { dumpTableNames, resolveBasePrefix, isMultisiteNetwork, normalizeClonedDb, MULTISITE_NOT_SUPPORTED } from '../lib/clone-db.js';
 import { generateMysqlDump } from '../lib/sqlite-to-mysql.js';
 import { loadSqlite } from '../lib/sqlite.js';
 import { success, error, table, spinner, info, isJsonMode } from '../lib/output.js';
@@ -267,7 +268,7 @@ export function registerLocalCommand(program: Command): void {
       // filesystem walk, no network) and stop. Previously this provisioned a
       // real site, then failed connecting to its not-yet-resolvable hostname.
       if (opts.dryRun && !targetRef) {
-        const excludes = ['database', 'db.php', 'mu-plugins', '.git', 'node_modules', '.DS_Store', ...(opts.exclude ?? [])];
+        const excludes = [...LOCAL_ONLY_WP_CONTENT, '.git', 'node_modules', '.DS_Store', ...(opts.exclude ?? [])];
         const files = listLocalFiles(join(instance.path, 'wp-content'), excludes);
         if (isJsonMode()) {
           console.log(JSON.stringify({ success: true, dry_run: true, would_create_site: localName, files }));
@@ -360,11 +361,9 @@ export function registerLocalCommand(program: Command): void {
       const conn = await ensureSshAccess(site.id);
       const remotePath = `${remoteDocRoot(conn)}/wp-content/`;
 
-      const extraArgs: string[] = [
-        '--exclude=database', // Don't push SQLite database to cloud (cloud uses MySQL)
-        '--exclude=db.php',
-        '--exclude=mu-plugins', // Playground mu-plugins are local-only
-      ];
+      // Don't push the SQLite database, db.php drop-in or Playground mu-plugins
+      // (local-only). Root-anchored, so a plugin's own `database/` dir still goes.
+      const extraArgs: string[] = LOCAL_ONLY_WP_CONTENT.map(p => `--exclude=${p}`);
       if (opts.exclude) {
         for (const pattern of opts.exclude) {
           extraArgs.push(`--exclude=${pattern}`);
@@ -451,11 +450,8 @@ export function registerLocalCommand(program: Command): void {
           extraArgs.push(`--include=${pattern}`);
         }
       }
-      extraArgs.push(
-        '--exclude=database', // Don't overwrite local SQLite database
-        '--exclude=db.php',
-        '--exclude=mu-plugins',
-      );
+      // Don't overwrite the local SQLite database, db.php drop-in or mu-plugins.
+      extraArgs.push(...LOCAL_ONLY_WP_CONTENT.map(p => `--exclude=${p}`));
       if (opts.exclude) {
         for (const pattern of opts.exclude) {
           extraArgs.push(`--exclude=${pattern}`);
@@ -571,6 +567,22 @@ export function registerLocalCommand(program: Command): void {
         dbSpin.fail('Database export failed: ' + err.message);
       }
 
+      // 4b. Find the real table prefix, and refuse a multisite network now —
+      // before pulling files or writing any database (FS#5811).
+      let configuredPrefix = '';
+      if (existsSync(dumpPath) && statSync(dumpPath).size > 0) {
+        const dumpTables = dumpTableNames(readFileSync(dumpPath, 'utf-8'));
+        const prefixRes = execViaSsh(conn, `cd ${remoteDocRoot(conn)} && wp config get table_prefix`);
+        configuredPrefix = prefixRes.exitCode === 0 ? parseTablePrefix(prefixRes.stdout, '') : '';
+        const basePrefix = resolveBasePrefix(dumpTables, configuredPrefix);
+        if (basePrefix !== null && isMultisiteNetwork(dumpTables, basePrefix)) {
+          deleteInstanceDir(name);
+          removeLocalInstance(name);
+          error(`${MULTISITE_NOT_SUPPORTED} Nothing was cloned and local instance "${name}" was removed.`);
+          process.exit(1);
+        }
+      }
+
       // 5. Pull wp-content via rsync
       const localWpContent = join(dir, 'wp-content') + '/';
       const remotePath = `${remoteDocRoot(conn)}/wp-content/`;
@@ -585,10 +597,7 @@ export function registerLocalCommand(program: Command): void {
       }
       const rsyncExit = await syncFiles(conn, remoteSource, localWpContent, [
         ...includeArgs,
-        '--exclude=cache',
-        '--exclude=upgrade',
-        '--exclude=wflogs',
-        '--exclude=backup*',
+        ...CLONE_WP_CONTENT_EXCLUDES.map(p => `--exclude=${p}`),
       ], false, true);
 
       if (rsyncExit !== 0) {
@@ -664,54 +673,15 @@ export function registerLocalCommand(program: Command): void {
           try {
             db.exec(sqliteSql);
 
-            // Find the table prefix and rename to wp_
-            const tableRows = db.prepare(
-              "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
-            ).all() as { name: string }[];
-            const allTables = tableRows.map(r => r.name);
-            const optionsTable = allTables.find(t => t.endsWith('_options'));
-            const oldPrefix = optionsTable ? optionsTable.replace('options', '') : 'wp_';
-
-            if (oldPrefix !== 'wp_') {
-              const renames = allTables
-                .filter(t => t.startsWith(oldPrefix))
-                .map(t => `ALTER TABLE \`${t}\` RENAME TO \`wp_${t.substring(oldPrefix.length)}\``);
-              db.exec(renames.join(';\n') + ';');
-
-              // Rename meta keys and option names that contain the old prefix
-              db.prepare(
-                'UPDATE wp_usermeta SET meta_key = REPLACE(meta_key, ?, ?) WHERE meta_key LIKE ?',
-              ).run(oldPrefix, 'wp_', oldPrefix + '%');
-              db.prepare(
-                'UPDATE wp_options SET option_name = REPLACE(option_name, ?, ?) WHERE option_name LIKE ?',
-              ).run(oldPrefix, 'wp_', oldPrefix + '%');
-            }
-
-            // Search-replace old cloud URL → localhost (bound params: no SQL injection)
+            // Rename the site's tables to wp_ and point its URLs at localhost,
+            // in one transaction (never a half-renamed DB).
             const localUrl = `http://127.0.0.1:${instance.port}`;
             const oldDomain = site.url || site.sub_domain || '';
-            const oldUrls = [
-              oldDomain,
-              oldDomain.replace('https://', 'http://'),
-            ].filter(Boolean);
-
-            const replaceStmts = [
-              'UPDATE wp_options SET option_value = REPLACE(option_value, ?, ?) WHERE option_value LIKE ?',
-              'UPDATE wp_posts SET post_content = REPLACE(post_content, ?, ?) WHERE post_content LIKE ?',
-              'UPDATE wp_posts SET guid = REPLACE(guid, ?, ?) WHERE guid LIKE ?',
-              'UPDATE wp_postmeta SET meta_value = REPLACE(meta_value, ?, ?) WHERE meta_value LIKE ?',
-              'UPDATE wp_comments SET comment_content = REPLACE(comment_content, ?, ?) WHERE comment_content LIKE ?',
-            ].map(s => db.prepare(s));
-
-            for (const oldUrl of oldUrls) {
-              const likePattern = '%' + oldUrl + '%';
-              for (const stmt of replaceStmts) {
-                stmt.run(oldUrl, localUrl, likePattern);
-              }
-            }
-            db.prepare(
-              "UPDATE wp_options SET option_value = ? WHERE option_name IN ('siteurl','home')",
-            ).run(localUrl);
+            normalizeClonedDb(db, {
+              configuredPrefix,
+              localUrl,
+              oldUrls: [oldDomain, oldDomain.replace('https://', 'http://')].filter(Boolean),
+            });
 
             // Get admin username for blueprint login step
             const adminRow = db.prepare(

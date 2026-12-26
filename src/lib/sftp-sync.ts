@@ -58,7 +58,9 @@ export interface SftpSyncOptions {
 /**
  * Convert a simple rsync-style pattern to a RegExp.
  * Supports `*` (any chars except /) and `**` (any chars). Trailing `/` and
- * leading `/` are stripped. Patterns without `/` match a path segment anywhere.
+ * leading `/` are stripped. Patterns without `/` match a path segment anywhere;
+ * any `/` (including a leading one, e.g. `/cache`) anchors the pattern to the
+ * path relative to the sync root, like rsync.
  */
 function patternToRegExp(pattern: string): { re: RegExp; anchored: boolean } {
   let p = pattern.replace(/\/+$/, '').replace(/^\/+/, '');
@@ -92,6 +94,17 @@ export function makeMatcher(patterns: string[]): (name: string, relPath: string)
     }
     return false;
   };
+}
+
+/**
+ * rsync-style filter for one entry: an `--include` match wins over an
+ * `--exclude` match (local.ts/sync.ts always place includes first, and rsync
+ * is first-match-wins).
+ */
+export function makeSkip(excludes: string[], includes: string[] = []): (name: string, relPath: string) => boolean {
+  const isExcluded = makeMatcher(excludes);
+  const isIncluded = makeMatcher(includes);
+  return (name: string, relPath: string) => !isIncluded(name, relPath) && isExcluded(name, relPath);
 }
 
 /**
@@ -143,12 +156,7 @@ function resolveConcurrency(): number {
  * default 4) to hide per-file SSH round-trip latency.
  */
 export async function syncViaSftp(conn: SshConnection, opts: SftpSyncOptions): Promise<number> {
-  const isExcluded = makeMatcher(opts.excludes);
-  const isIncluded = makeMatcher(opts.includes ?? []);
-  const skip = (name: string, relPath: string): boolean => {
-    if (isIncluded(name, relPath)) return false;
-    return isExcluded(name, relPath);
-  };
+  const skip = makeSkip(opts.excludes, opts.includes ?? []);
 
   const auth = buildAuth(conn);
   if (!auth.privateKey && !auth.agent) {

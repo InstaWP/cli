@@ -132,9 +132,9 @@ All commands support `--json` for machine-readable output.
 2. Strip SSH MOTD from dump output
 3. Convert MySQL → SQLite using `mysql2sqlite` (awk script)
 4. Import directly into `.ht.sqlite` via `sqlite3` CLI
-5. Rename table prefix to `wp_` (tables + meta keys + option names)
+5. Rename table prefix to `wp_` (tables + meta keys + option names), in ONE SQLite transaction (`normalizeClonedDb`, `lib/clone-db.ts`). The base prefix is the remote `wp config get table_prefix` when the dump's tables back it up, else the shortest P with both `P+users` and `P+usermeta` — never "the first `*_options` table", which on a multisite is a subsite's `P2_options` (FS#5811). **Multisite networks are refused** (`P+blogs`/`P+sitemeta` in the dump) right after the export, before any file pull or DB write, and the half-made instance is removed.
 6. Search-replace cloud URL → `http://127.0.0.1:<port>` across all tables
-7. Pull wp-content via rsync (plugins, themes, uploads)
+7. Pull wp-content via rsync (plugins, themes, uploads), skipping `CLONE_WP_CONTENT_EXCLUDES` (`/cache`, `/upgrade`, `/wflogs`, `/backup*`) — root-anchored, so a theme's own `cache/` source dir (Divi) is kept
 8. Pull non-core root files (CLAUDE.md, .htaccess, etc.)
 9. Generate blueprint with `WP_SQLITE_AST_DRIVER=true` + `login` step with actual admin username
 10. Write error suppression mu-plugin
@@ -219,7 +219,7 @@ Windows ships with `ssh`/`scp` but not `rsync`, `awk`, or `sqlite3`. The CLI wor
 - `syncFiles()` in `src/lib/ssh-connection.ts` is the dispatcher. On macOS/Linux it shells out to `rsync` (delta sync). On Windows it calls `syncViaSftp()` (`src/lib/sftp-sync.ts`).
 - **Why not bundle rsync on Windows?** We tried (betas 4–9). msys2 rsync.exe cannot drive **native Windows OpenSSH** — incompatible pipe/signal semantics produce `connection unexpectedly closed (0 bytes)` + `sigpacket: Suppressing signal 30`. Bundling an msys ssh too would drag in the whole Heimdal/Kerberos DLL chain (~3.5 MB, ~15 brittle DLLs). Pure-JS SFTP sidesteps all of it.
 - **Trade-off**: SFTP does full-file copy (no rsync delta). Fine for wp-content; slower on large repeat syncs.
-- `syncViaSftp` mirrors rsync's exclude/include patterns via `makeMatcher` (exact names match at any depth; `*` globs don't cross `/`; patterns with `/` are anchored to the relative path).
+- `syncViaSftp` mirrors rsync's exclude/include patterns via `makeMatcher` (exact names match at any depth; `*` globs don't cross `/`; patterns with `/` — including a leading one, `/cache` — are anchored to the relative path, like rsync). Default excludes on wp-content (`CLONE_WP_CONTENT_EXCLUDES`, `LOCAL_ONLY_WP_CONTENT` in `lib/local-instance.ts`) are always root-anchored; an unanchored default drops every plugin/theme dir of that name.
 
 ### Resolution order (busybox)
 - `findAwk()` (`src/commands/local.ts`) prefers bundled `busybox.exe` on Windows, then `awk`/`gawk` in PATH, then common Git-for-Windows dirs.
