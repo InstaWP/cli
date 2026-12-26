@@ -33,12 +33,17 @@ describe('dumpTableNamesFromFile', () => {
   it('streams a dump with lines longer than the chunk, and a CREATE TABLE across a chunk boundary', () => {
     const dir = mkdtempSync(join(tmpdir(), 'iwp-dumpnames-'));
     try {
-      // mysqldump escapes newlines inside values (`\\n`), so a row is one physical line.
-      const big = "INSERT INTO `t_posts` VALUES (1,'" + 'x'.repeat(3 * 1024 * 1024) + "\\nCREATE TABLE `fake`');\n";
+      const MiB = 1024 * 1024;
       // Pad so the next CREATE TABLE line straddles the 1 MiB chunk boundary.
       const head = 'CREATE TABLE `t_users` (id int);\n';
-      const pad = '-- ' + 'p'.repeat(1024 * 1024 - head.length - 3 - 10) + '\n';
-      const sql = head + pad + 'CREATE TABLE `t_usermeta` (id int);\n' + big + 'CREATE TABLE `t_options` (id int);';
+      const pad = '-- ' + 'p'.repeat(MiB - head.length - 3 - 10) + '\n';
+      const before = head + pad + 'CREATE TABLE `t_usermeta` (id int);\n';
+      // A long INSERT row (mysqldump escapes newlines inside values, so it is one
+      // physical line) carrying the text `CREATE TABLE` exactly at the 3 MiB chunk
+      // start: the streamer must know it is mid-line there.
+      const pre = "INSERT INTO `t_posts` VALUES (1,'";
+      const big = pre + 'x'.repeat(3 * MiB - before.length - pre.length) + "CREATE TABLE `t_blogs` x');\n";
+      const sql = before + big + 'CREATE TABLE `t_options` (id int);';
       const f = join(dir, 'd.sql');
       writeFileSync(f, sql, 'latin1');
       expect(dumpTableNamesFromFile(f)).toEqual(['t_users', 't_usermeta', 't_options']);
@@ -136,6 +141,13 @@ describe('normalizeClonedDb', () => {
     normalizeClonedDb(db, OPTS);
     const keys = (db.prepare('SELECT meta_key FROM wp_usermeta ORDER BY umeta_id').all() as { meta_key: string }[]).map(r => r.meta_key);
     expect(keys).toEqual(['wp_capabilities', 'wp_x_ab_y', 'abXcap']);
+  });
+
+  it('an empty prefix renames tables but leaves meta keys and option names alone', () => {
+    const db = makeSite('');
+    normalizeClonedDb(db, OPTS);
+    expect(db.prepare("SELECT option_value FROM wp_options WHERE option_name='siteurl'").get()).toEqual({ option_value: OPTS.localUrl });
+    expect(db.prepare("SELECT meta_key FROM wp_usermeta").get()).toEqual({ meta_key: 'capabilities' });
   });
 
   it('refuses a multisite network before changing anything', () => {

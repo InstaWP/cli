@@ -15,6 +15,7 @@ const h = vi.hoisted(() => ({
   syncFiles: vi.fn(async () => 0),
   deleteInstanceDir: vi.fn(),
   removeLocalInstance: vi.fn(),
+  ensureSshAccess: vi.fn(async () => ({ host: 'h', port: 22, username: 'u', domain: 'net.example.test', privateKeyPath: '/k' })),
   getLocalInstance: vi.fn(),
   getLocalInstances: vi.fn((): Record<string, unknown> => ({})),
 }));
@@ -41,9 +42,7 @@ vi.mock('../lib/local-env.js', () => ({
 vi.mock('../lib/site-resolver.js', () => ({
   resolveSite: async () => ({ id: 42, name: 'net', sub_domain: 'net.example.test', url: 'https://net.example.test', php_version: '8.2', wp_version: '6.7' }),
 }));
-vi.mock('../lib/ssh-keys.js', () => ({
-  ensureSshAccess: async () => ({ host: 'h', port: 22, username: 'u', domain: 'net.example.test', privateKeyPath: '/k' }),
-}));
+vi.mock('../lib/ssh-keys.js', () => ({ ensureSshAccess: h.ensureSshAccess }));
 vi.mock('../lib/ssh-connection.js', () => ({
   execViaSshToFile: h.execViaSshToFile,
   execViaSsh: h.execViaSsh,
@@ -145,6 +144,7 @@ describe('local clone: table prefix + multisite (FS#5811)', () => {
     h.dir = mkdtempSync(join(tmpdir(), 'iwp-clone-ms-'));
     h.out = [];
     for (const f of [h.execViaSshToFile, h.execViaSsh, h.syncFiles, h.deleteInstanceDir, h.removeLocalInstance]) f.mockReset();
+    h.ensureSshAccess.mockClear();
     h.syncFiles.mockImplementation(async () => 0);
     h.getLocalInstances.mockReset();
     h.getLocalInstances.mockImplementation(() => ({}));
@@ -195,6 +195,17 @@ describe('local clone: table prefix + multisite (FS#5811)', () => {
     expect(h.syncFiles).not.toHaveBeenCalled();
     expect(h.deleteInstanceDir).not.toHaveBeenCalled();
     expect(h.removeLocalInstance).not.toHaveBeenCalled();
+  });
+
+  it('an existing instance without --force fails before SSH access', async () => {
+    remote(SINGLE_DUMP, 'xyz_\n');
+    h.getLocalInstances.mockImplementation(() => ({ 'net-local': { name: 'net-local' } }));
+
+    const { exitCode, text } = await runClone();
+
+    expect(exitCode).toBe(1);
+    expect(text).toContain('Local instance "net-local" already exists');
+    expect(h.ensureSshAccess).not.toHaveBeenCalled();
   });
 
   it('a multisite next to a SHORTER leftover single-site table set is still refused (uses the remote prefix)', async () => {

@@ -508,6 +508,13 @@ export function registerLocalCommand(program: Command): void {
         info(chalk.yellow("The site's files will be cloned, but its database can't be imported. ") + err.message);
       }
 
+      const instances = getLocalInstances();
+      const name = opts.name ? sanitizeName(opts.name) : defaultInstanceName(site);
+      if (instances[name] && !opts.force) {
+        error(`Local instance "${name}" already exists. Use --force to overwrite or --name to pick a different name.`);
+        process.exit(1);
+      }
+
       // SSH access, then refuse a multisite network before anything local is
       // created or (with --force) deleted (FS#5811). Step 4b re-checks the dump.
       const conn = await ensureSshAccess(site.id);
@@ -518,14 +525,7 @@ export function registerLocalCommand(program: Command): void {
       }
 
       // 2. Create local instance
-      const instances = getLocalInstances();
-      const name = opts.name ? sanitizeName(opts.name) : defaultInstanceName(site);
-
       if (instances[name]) {
-        if (!opts.force) {
-          error(`Local instance "${name}" already exists. Use --force to overwrite or --name to pick a different name.`);
-          process.exit(1);
-        }
         // Force: delete existing instance first
         stopServerProcess(instances[name]);
         deleteInstanceDir(name);
