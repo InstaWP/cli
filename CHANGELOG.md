@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.0.1-beta.37 (2026-12-29)
+
+### Fixed — `local clone` dropped theme and plugin folders named `cache`, `upgrade` or `backup*`
+
+The clone skips junk folders in `wp-content` (`cache`, `upgrade`, `wflogs`, `backup*`), but the rule matched those names at any depth. That dropped real code, such as Divi's `themes/Divi/core/components/cache/`, and the cloned site fataled.
+
+- The skip rules now apply only at the top of `wp-content` (plus `uploads/backup*` and `uploads/cache`). Nested folders with those names are copied. This works the same over rsync (macOS/Linux) and SFTP (Windows).
+- Plugins whose folder starts with `backup` (BackupBuddy, Backuply …) were dropped entirely before; they are now cloned.
+- `local push` and `local pull` likewise skip only the top-level `database/`, `db.php` and `mu-plugins/`, no longer same-named folders inside plugins or themes.
+- The workaround `--include themes/Divi/core/components/cache` still works but is no longer needed.
+
+### Fixed — `local clone` picked the wrong table prefix and left a half-converted database
+
+The clone took the table prefix from the first table ending in `_options`. A plugin table such as `xyz_e_options`, or a multisite subsite's `xyz_2_options`, sorts first, so only some tables were renamed and the import failed with `no such table: wp_usermeta`.
+
+- The prefix now comes from the site's `$table_prefix`, checked against its `users`/`usermeta` tables (falling back to the shortest prefix that has both).
+- Table renames and URL updates run in one transaction: a failure rolls everything back instead of leaving a half-renamed database.
+- A failed SSH check, or a name that's already taken, now stops the clone before any local site is created.
+
+### Changed — `local clone` refuses multisite networks
+
+Multisite networks aren't supported by `local clone` yet. Before, the clone ran to the end and left a broken copy. It now stops before copying anything: "This site is a WordPress multisite network. `local clone` doesn't support multisite networks yet. Nothing was cloned." With `--force`, an existing local site of the same name is no longer deleted first.
+
 ## 0.0.1-beta.36 (2026-10-13)
 
 ### Fixed — `instawp logs` reported "No readable log found" when the log existed
