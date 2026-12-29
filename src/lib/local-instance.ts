@@ -21,6 +21,28 @@ export function defaultInstanceName(site: { id: number; name?: string; sub_domai
 }
 
 /**
+ * wp-content paths `local clone` never pulls. The leading `/` anchors each to the
+ * wp-content root, for rsync and the Windows SFTP matcher alike: an unanchored
+ * `cache` also matched every nested dir named `cache`, which dropped Divi's
+ * `themes/Divi/core/components/cache/` and fataled the clone (FS#5811).
+ */
+export const CLONE_WP_CONTENT_EXCLUDES: readonly string[] = [
+  '/cache', '/upgrade', '/wflogs', '/backup*',
+  // Backup archives and caches that plugins write under uploads/
+  // (BackupBuddy's backupbuddy_backups, BackupGuard's backup-guard …).
+  // The old unanchored patterns caught these too; keep skipping them.
+  '/uploads/backup*', '/uploads/cache',
+];
+
+/**
+ * Local-only paths at the wp-content root that `local push`/`local pull` never
+ * transfer: the SQLite database dir, the `db.php` drop-in and Playground's
+ * mu-plugins. Root-anchored so a plugin's own `database/` dir or bundled
+ * `db.php` (e.g. Query Monitor's) still syncs.
+ */
+export const LOCAL_ONLY_WP_CONTENT: readonly string[] = ['/database', '/db.php', '/mu-plugins'];
+
+/**
  * Extract a table prefix from `wp config get table_prefix` stdout, ignoring an
  * SSH login banner/MOTD that InstaWP servers prepend to non-interactive command
  * output. Returns the LAST identifier-only line (the command's real output comes
